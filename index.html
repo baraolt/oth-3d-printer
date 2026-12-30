@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Log in</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer">
+<style>
+:root{color-scheme:light dark;--panel:light-dark(#fff,#171b1f);--ink:light-dark(#14181b,#eef1f2);--line:light-dark(#d9dde0,#30373d);--field:light-dark(#f1f3f4,#22282d);--sky:light-dark(#8fc6d8,#16323d);--bed:light-dark(#2d343a,#0c1114)}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:16px;background:linear-gradient(var(--sky) 62%,var(--bed) 62%);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+form{width:100%;max-width:360px;background:var(--panel);border-radius:10px;padding:24px;display:grid;gap:14px}h1{margin:0;font-size:32px;line-height:1.05}
+label{font-weight:500}input[type=password]{width:100%;margin-top:4px}input[type=password],button{min-height:44px;font:inherit;border-radius:6px;border:1px solid var(--line);background:var(--field);color:inherit;padding:0 12px}
+.keep{display:flex;gap:10px;align-items:center;min-height:44px}.keep input{width:20px;height:20px}button{background:#e8452c;border-color:#e8452c;color:#fff;font-weight:600;cursor:pointer}button:disabled{opacity:.6}
+p{margin:0;min-height:1.45em}:focus-visible{outline:3px solid light-dark(#1273a8,#6cc9ee);outline-offset:2px}
+</style></head><body>
+<form id="login"><h1>Log in</h1><label>Password<input type="password" id="pw" autocomplete="current-password" required autofocus></label>
+<label class="keep"><input type="checkbox" id="stay"> Stay logged in on this device</label><button id="go">Log in</button><p id="note" role="status"></p></form>
+<script type="module">
+const $ = id => document.getElementById(id), say = t => { $('note').textContent = t; };
+const idb = (mode, f) => new Promise((ok, no) => { const r = indexedDB.open('sitelock', 1); r.onupgradeneeded = () => r.result.createObjectStore('key'); r.onerror = () => no(r.error); r.onsuccess = () => { const q = f(r.result.transaction('key', mode).objectStore('key')); q.onsuccess = () => ok(q.result); q.onerror = () => no(q.error); }; });
+const box = fetch('content.bin', { cache: 'no-cache' }).then(r => { if (!r.ok) throw new Error('content.bin is missing'); return r.arrayBuffer(); }); box.catch(() => { });
+// content.bin: 4 bytes rounds, 16 bytes salt, 12 bytes nonce, then the encrypted site
+async function derive(pw) {
+  const b = await box, base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: b.slice(4, 20), iterations: new DataView(b).getUint32(0) }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+}
+async function open(key) {
+  const b = await box, z = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b.slice(20, 32) }, key, b.slice(32));
+  return JSON.parse(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+}
+async function start(files) {
+  const urls = {}, link = name => {        // hand each module to the browser from memory, dependencies first
+    if (urls[name]) return urls[name];
+    const dir = name.includes('/') ? name.slice(0, name.lastIndexOf('/') + 1) : '';
+    const src = !name.endsWith('.js') ? files[name] : files[name].replace(/(from\s*|import\s*|new URL\()(["'])\.\/([^"']+)\2/g, (all, pre, q, to) => files[dir + to] === undefined ? all : pre + q + link(dir + to) + q);
+    return urls[name] = URL.createObjectURL(new Blob([src], { type: name.endsWith('.js') ? 'text/javascript' : 'text/plain' }));
+  };
+  const page = new DOMParser().parseFromString(files['index.html'], 'text/html'), run = [...page.querySelectorAll('script[src]')].map(s => { s.remove(); return s.getAttribute('src'); });
+  for (const a of page.querySelectorAll('a[download]')) { const f = a.getAttribute('href'); if (files[f] !== undefined) { a.href = link(f); a.download = f; } }
+  document.head.replaceChildren(...page.head.childNodes); document.body.replaceWith(page.body);
+  const no = document.createElement('meta'); no.name = 'robots'; no.content = 'noindex,nofollow,noarchive'; document.head.append(no);
+  const out = document.createElement('button'); out.textContent = 'Log out'; out.onclick = async () => { try { await idb('readwrite', s => s.clear()); } catch { } location.reload(); }; document.getElementById('bar')?.append(out);
+  for (const s of run) await import(link(s));
+}
+$('login').onsubmit = async e => {
+  e.preventDefault(); $('go').disabled = true; say('Checking…');
+  try {
+    if (!crypto.subtle) throw new Error('Open this page over https to log in.');
+    await box; const key = await derive($('pw').value); let files;
+    try { files = await open(key); } catch { say('That password is not right.'); $('pw').select(); return; }
+    if ($('stay').checked) await idb('readwrite', s => s.put(key, 'key')).catch(() => { });
+    await start(files);
+  } catch (err) { if ($('note')) say('Could not log in: ' + err.message); else console.error(err); }
+  finally { if ($('go')) $('go').disabled = false; }
+};
+let kept = null; try { kept = await idb('readonly', s => s.get('key')); } catch { }
+if (kept) { let files = null; try { files = await open(kept); } catch { } if (files) await start(files); }
+</script></body></html>
